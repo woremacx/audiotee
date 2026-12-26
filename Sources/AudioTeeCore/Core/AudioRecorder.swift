@@ -9,6 +9,7 @@ public class AudioRecorder {
   private var audioBuffer: AudioBuffer?
   private var outputHandler: AudioOutputHandler
   private var converter: AudioFormatConverter?
+  private let allowUnconvertedFallback: Bool
 
   /// The audio format this recorder produces (after any conversion).
   public var outputFormat: AudioStreamBasicDescription {
@@ -22,10 +23,11 @@ public class AudioRecorder {
 
   public init(
     deviceID: AudioObjectID, outputHandler: AudioOutputHandler, convertToSampleRate: Double? = nil,
-    chunkDuration: Double = 0.2
+    chunkDuration: Double = 0.2, allowUnconvertedFallback: Bool = true
   ) throws {
     self.deviceID = deviceID
     self.outputHandler = outputHandler
+    self.allowUnconvertedFallback = allowUnconvertedFallback
 
     // Get source format and set up conversion if requested
     let sourceFormat = try AudioFormatManager.getDeviceFormat(deviceID: deviceID)
@@ -126,17 +128,22 @@ public class AudioRecorder {
   }
 
   public func stopRecording() {
-    processAudioBuffer()
-    outputHandler.handleStreamStop()
-    cleanupIOProc()
+    stopRecording(includePartialChunk: false)
   }
 
-  private func processAudioBuffer() {
-    audioBuffer?.processChunks { pointer, count in
+  public func stopRecording(includePartialChunk: Bool) {
+    cleanupIOProc()
+    processAudioBuffer(includePartialChunk: includePartialChunk)
+    outputHandler.handleStreamStop()
+  }
+
+  private func processAudioBuffer(includePartialChunk: Bool = false) {
+    audioBuffer?.processChunks(includePartialChunk: includePartialChunk) { pointer, count in
       if let converter = self.converter {
-        if !converter.transform(from: pointer, count: count, handler: { outPtr, outCount in
+        let converted = converter.transform(from: pointer, count: count) { outPtr, outCount in
           self.outputHandler.handleAudioData(outPtr, count: outCount)
-        }) {
+        }
+        if !converted && self.allowUnconvertedFallback {
           // Conversion failed — pass through unconverted audio
           self.outputHandler.handleAudioData(pointer, count: count)
         }
