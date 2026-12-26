@@ -71,6 +71,9 @@ Replace the path below with `.build/<arch>/<target>/audiotee`, e.g. `build/arm64
 # Record directly to a WAV file and press Ctrl+C to finalize it
 ./audiotee --native-stereo --output recording.wav
 
+# Record the device stream as FLAC using ffmpeg on PATH
+./audiotee --native-stereo --output recording.flac
+
 # Pipe to another program
 ./audiotee | your_audio_processing_tool
 
@@ -92,6 +95,12 @@ Note that performing _any_ sample rate conversion will also convert the output b
 
 # Any sample rate (even one matching your device default) converts to 16-bit signed integers (half the bandwidth)
 ./audiotee --sample-rate 16000
+
+# Capture with --native-stereo and use ffmpeg on PATH to save CD-format PCM
+./audiotee --cd -o cd.wav
+
+# Store the same CD-format audio as FLAC
+./audiotee --cd -o cd.flac
 
 # Other supported sample rates: 22050, 24000, 32000, 44100, 48000
 ./audiotee --sample-rate 44100
@@ -130,14 +139,16 @@ Note that trying to include or exclude a PID which isn't currently playing audio
 
 ## Output
 
-AudioTee writes raw PCM chunks to `stdout` by default. Use `-o` or `--output` to create a file directly. A `.wav` extension selects WAV, and other extensions select raw PCM. The WAV uses the recorder's PCM format. Press Ctrl+C to stop recording and finalize the WAV header. Choose a new filename for each recording. Logging, metadata, and status information go to `stderr`.
+AudioTee writes raw PCM chunks to `stdout` by default. Use `-o` or `--output` to create a file directly. A `.wav` extension selects WAV, `.flac` selects FLAC using ffmpeg on `PATH`, and other extensions select raw PCM. Press Ctrl+C to stop recording and finalize the file. Choose a new filename for each recording. Logging, metadata, and status information go to `stderr`.
+
+FLAC output keeps the capture rate and channel count by default. It encodes float PCM as 24-bit integers and signed 16-bit PCM as 16-bit. `--sample-rate` sets the output rate and selects 16-bit, and `--cd` selects 44.1 kHz, stereo, and 16-bit.
 
 ### Audio format
 
-- **Format**: Raw PCM, or WAV with `--output recording.wav`
+- **Format**: Raw PCM, WAV, or FLAC
 - **Channels**: 1 in Mono mode (default), 2 in stereo mode
 - **Sample rate**: Matches your output device's sample rate by default (configurable)
-- **Bit depth**: 32-bit float by default, or 16-bit when sample rate conversion is performed
+- **Bit depth**: 32-bit float by default for PCM, 24-bit for FLAC from float, and 16-bit with `--sample-rate` or `--cd`
 - **Endianness**: Little-endian
 - **Chunk duration**: 200ms by default (configurable)
 
@@ -159,8 +170,9 @@ All program logs are written to `stderr` and can be captured separately:
 - `--exclude-processes`: Process IDs to exclude (space-separated, empty = none)
 - `--mute`: Mute processes being tapped
 - `--stereo`: Record in stereo
+- `--cd`: Capture with `--native-stereo` and use ffmpeg for 44.1 kHz, two-channel, signed 16-bit PCM output
 - `--native-stereo`: Capture the default output device's first stream, which must be stereo
-- `-o`, `--output`: Create an output file and use WAV for a `.wav` extension
+- `-o`, `--output`: Create a `.wav`, `.flac`, or raw PCM output file
 - `--sample-rate`: Target sample rate (8000, 16000, 22050, 24000, 32000, 44100, 48000)
 - `--chunk-duration`: Audio chunk duration in seconds [default: 0.2, max: 5.0]
 

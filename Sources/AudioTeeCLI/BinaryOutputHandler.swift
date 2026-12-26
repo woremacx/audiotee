@@ -9,12 +9,17 @@ class BinaryAudioOutputHandler: AudioOutputHandler {
   private let outputURL: URL?
   private var rawFile: Int32?
   private var wavFile: AudioFileID?
+  private var encoder: FFmpegOutputEncoder?
   private var bytesPerPacket = 0
   private var nextPacket: Int64 = 0
   private var writeError: OutputError?
 
   var writesWAV: Bool {
     return outputURL?.pathExtension.lowercased() == "wav"
+  }
+
+  var writesFLAC: Bool {
+    return outputURL?.pathExtension.lowercased() == "flac"
   }
 
   init(outputPath: String?) {
@@ -25,7 +30,13 @@ class BinaryAudioOutputHandler: AudioOutputHandler {
     try? finish()
   }
 
-  func prepare(format: AudioStreamBasicDescription) throws {
+  func prepare(format: AudioStreamBasicDescription, cd: Bool, sampleRate: Int?) throws {
+    if cd || writesFLAC {
+      let container: FFmpegOutputEncoder.Container = writesFLAC ? .flac : (writesWAV ? .wav : .raw)
+      encoder = try FFmpegOutputEncoder(
+        format: format, outputURL: outputURL, container: container, cd: cd, sampleRate: sampleRate)
+      return
+    }
     guard let outputURL = outputURL else { return }
 
     if writesWAV {
@@ -83,7 +94,7 @@ class BinaryAudioOutputHandler: AudioOutputHandler {
       return
     }
 
-    let fd = rawFile ?? STDOUT_FILENO
+    let fd = encoder?.input.fileDescriptor ?? rawFile ?? STDOUT_FILENO
     var written = 0
     while written < count {
       let result = write(fd, pointer.advanced(by: written), count - written)
@@ -92,8 +103,9 @@ class BinaryAudioOutputHandler: AudioOutputHandler {
       } else if result < 0 && errno == EINTR {
         continue
       } else {
-        if rawFile != nil {
-          failWrite("Could not write PCM to the output file (errno \(result < 0 ? errno : EIO))")
+        if encoder != nil || rawFile != nil {
+          let destination = encoder != nil ? "ffmpeg" : "the output file"
+          failWrite("Could not write PCM to \(destination) (errno \(result < 0 ? errno : EIO))")
         }
         break
       }
@@ -108,6 +120,10 @@ class BinaryAudioOutputHandler: AudioOutputHandler {
   }
 
   func finish() throws {
+    if let encoder = encoder {
+      self.encoder = nil
+      try encoder.finish()
+    }
     var closeError: OutputError?
     if let file = wavFile {
       wavFile = nil
@@ -127,7 +143,8 @@ class BinaryAudioOutputHandler: AudioOutputHandler {
   }
 
   func handleMetadata(_ metadata: AudioStreamMetadata) {
-    AudioTeeLogging.logger.writeMessage(.metadata, data: metadata)
+    let outputMetadata = encoder?.outputMetadata(from: metadata) ?? metadata
+    AudioTeeLogging.logger.writeMessage(.metadata, data: outputMetadata)
   }
 
   func handleStreamStart() {
@@ -139,6 +156,6 @@ class BinaryAudioOutputHandler: AudioOutputHandler {
   }
 }
 
-private struct OutputError: Error, CustomStringConvertible {
+struct OutputError: Error, CustomStringConvertible {
   let description: String
 }

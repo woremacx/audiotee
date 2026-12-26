@@ -9,6 +9,7 @@ struct AudioTee {
   var mute: Bool = false
   var stereo: Bool = false
   var nativeStereo: Bool = false
+  var cd: Bool = false
   var outputPath: String?
   var sampleRate: Double?
   var chunkDuration: Double = 0.2
@@ -30,6 +31,8 @@ struct AudioTee {
         Examples:
           audiotee                              # Auto format, tap all processes
           audiotee --native-stereo -o take.wav   # Record a WAV file, stop with Ctrl+C
+          audiotee --cd -o cd.wav                # Record stereo 44.1 kHz, 16-bit PCM
+          audiotee --native-stereo -o take.flac  # Encode the device stream with ffmpeg
           audiotee --sample-rate 16000          # Convert to 16kHz mono for ASR
           audiotee --sample-rate 8000           # Convert to 8kHz for telephony
           audiotee --include-processes 1234     # Only tap process 1234
@@ -48,11 +51,13 @@ struct AudioTee {
     parser.addFlag(name: "mute", help: "Mute processes being tapped")
     parser.addFlag(name: "stereo", help: "Records in stereo")
     parser.addFlag(
+      name: "cd", help: "Capture with --native-stereo and use ffmpeg for 44.1 kHz, 16-bit PCM")
+    parser.addFlag(
       name: "native-stereo",
       help: "Capture the default output device's first stream, which must be stereo")
     parser.addOption(
       name: "output", shortName: "o",
-      help: "Create an output file (WAV for .wav, raw PCM otherwise)")
+      help: "Create a .wav, .flac (via ffmpeg), or raw PCM output file")
     parser.addOption(
       name: "sample-rate",
       help: "Target sample rate (8000, 16000, 22050, 24000, 32000, 44100, 48000)")
@@ -71,6 +76,7 @@ struct AudioTee {
       audioTee.mute = parser.getFlag("mute")
       audioTee.stereo = parser.getFlag("stereo")
       audioTee.nativeStereo = parser.getFlag("native-stereo")
+      audioTee.cd = parser.getFlag("cd")
       audioTee.outputPath = try parser.getOptionalValue("output", as: String.self)
       audioTee.sampleRate = try parser.getOptionalValue("sample-rate", as: Double.self)
       audioTee.chunkDuration = try parser.getValue("chunk-duration", as: Double.self)
@@ -102,9 +108,26 @@ struct AudioTee {
       throw ArgumentParserError.validationFailed(
         "Cannot specify both --include-processes and --exclude-processes")
     }
+    if cd, let sampleRate = sampleRate, sampleRate != Double(FFmpegOutputEncoder.cdSampleRate) {
+      throw ArgumentParserError.validationFailed("--cd requires a sample rate of 44100 Hz")
+    }
   }
 
   func run() throws {
+    let outputHandler = BinaryAudioOutputHandler(outputPath: outputPath)
+    let useFFmpeg = cd || outputHandler.writesFLAC
+    var ffmpegRate: Int?
+    if useFFmpeg {
+      if let sampleRate = sampleRate {
+        guard AudioFormatConverter.isValidSampleRate(sampleRate) else {
+          throw ArgumentParserError.validationFailed(
+            "Unsupported --sample-rate value \(sampleRate)")
+        }
+        ffmpegRate = Int(sampleRate)
+      }
+      // A closed ffmpeg pipe must report a write error rather than terminate the recorder.
+      signal(SIGPIPE, SIG_IGN)
+    }
     var stopRequested = false
     let signalSources = [SIGINT, SIGTERM].map { number in
       let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
@@ -136,13 +159,14 @@ struct AudioTee {
 
     // Convert include/exclude processes to TapConfiguration format
     let (processes, isExclusive) = convertProcessFlags()
+    let useNativeStereo = nativeStereo || cd
 
     let tapConfig = TapConfiguration(
       processes: processes,
       muteBehavior: mute ? .muted : .unmuted,
       isExclusive: isExclusive,
-      isMono: !stereo && !nativeStereo,
-      useNativeStereo: nativeStereo
+      isMono: !stereo && !useNativeStereo,
+      useNativeStereo: useNativeStereo
     )
 
     let audioTapManager = AudioTapManager()
@@ -167,11 +191,11 @@ struct AudioTee {
       throw ExitCode.failure
     }
 
-    let outputHandler = BinaryAudioOutputHandler(outputPath: outputPath)
     let recorder = try AudioRecorder(
-      deviceID: deviceID, outputHandler: outputHandler, convertToSampleRate: sampleRate,
+      deviceID: deviceID, outputHandler: outputHandler,
+      convertToSampleRate: useFFmpeg ? nil : sampleRate,
       chunkDuration: chunkDuration, allowUnconvertedFallback: !outputHandler.writesWAV)
-    try outputHandler.prepare(format: recorder.outputFormat)
+    try outputHandler.prepare(format: recorder.outputFormat, cd: cd, sampleRate: ffmpegRate)
     try recorder.startRecording()
 
     // Run until the run loop is stopped (by signal handler)
@@ -183,7 +207,7 @@ struct AudioTee {
     }
 
     AudioTeeLogging.logger.info("Shutting down...")
-    recorder.stopRecording(includePartialChunk: outputHandler.writesWAV)
+    recorder.stopRecording(includePartialChunk: outputHandler.writesWAV || useFFmpeg)
     try outputHandler.finish()
   }
 
