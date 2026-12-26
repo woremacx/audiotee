@@ -68,6 +68,9 @@ Replace the path below with `.build/<arch>/<target>/audiotee`, e.g. `build/arm64
 # Redirect audio to a file
 ./audiotee > output.pcm
 
+# Record directly to a WAV file and press Ctrl+C to finalize it
+./audiotee --native-stereo --output recording.wav
+
 # Pipe to another program
 ./audiotee | your_audio_processing_tool
 
@@ -127,11 +130,11 @@ Note that trying to include or exclude a PID which isn't currently playing audio
 
 ## Output
 
-AudioTee writes raw PCM audio data directly to `stdout` in chunks. All logging, metadata, and status information is written to `stderr`.
+AudioTee writes raw PCM chunks to `stdout` by default. Use `-o` or `--output` to create a file directly. A `.wav` extension selects WAV, and other extensions select raw PCM. The WAV uses the recorder's PCM format. Press Ctrl+C to stop recording and finalize the WAV header. Choose a new filename for each recording. Logging, metadata, and status information go to `stderr`.
 
 ### Audio format
 
-- **Format**: Raw PCM audio data
+- **Format**: Raw PCM, or WAV with `--output recording.wav`
 - **Channels**: 1 in Mono mode (default), 2 in stereo mode
 - **Sample rate**: Matches your output device's sample rate by default (configurable)
 - **Bit depth**: 32-bit float by default, or 16-bit when sample rate conversion is performed
@@ -157,6 +160,7 @@ All program logs are written to `stderr` and can be captured separately:
 - `--mute`: Mute processes being tapped
 - `--stereo`: Record in stereo
 - `--native-stereo`: Capture the default output device's first stream, which must be stereo
+- `-o`, `--output`: Create an output file and use WAV for a `.wav` extension
 - `--sample-rate`: Target sample rate (8000, 16000, 22050, 24000, 32000, 44100, 48000)
 - `--chunk-duration`: Audio chunk duration in seconds [default: 0.2, max: 5.0]
 

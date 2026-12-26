@@ -159,6 +159,24 @@ final class AudioBufferTests: XCTestCase {
     XCTAssertEqual(chunks[0], crossBoundaryData)
   }
 
+  func testFlushPartialChunkAcrossWrapAround() {
+    let format = makeFormat(sampleRate: 8000)
+    let buffer = AudioBuffer(format: format, chunkDuration: 0.3)
+    appendData(makeData(byte: 0xAA, count: 158400), to: buffer)
+    XCTAssertEqual(collectChunks(from: buffer).count, 33)
+
+    let tail = makeData(byte: 0xBB, count: 1600) + makeData(byte: 0xCC, count: 400)
+    appendData(tail, to: buffer)
+    XCTAssertTrue(collectChunks(from: buffer).isEmpty)
+
+    var flushed: [Data] = []
+    buffer.processChunks(includePartialChunk: true) { pointer, count in
+      flushed.append(Data(bytes: pointer, count: count))
+    }
+    XCTAssertEqual(flushed, [tail])
+    buffer.processChunks(includePartialChunk: true) { _, _ in XCTFail("Tail was flushed twice") }
+  }
+
   // MARK: - Overflow guard
 
   func testOverflowPreventsWrite() {

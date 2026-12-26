@@ -23,7 +23,7 @@ public class AudioBuffer {
   public init(format: AudioStreamBasicDescription, chunkDuration: Double = 0.2) {
     // Pre-calculate chunk parameters
     let bytesPerFrame = Int(format.mBytesPerFrame)
-    let samplesPerChunk = Int(format.mSampleRate * chunkDuration)
+    let samplesPerChunk = max(1, Int(format.mSampleRate * chunkDuration))
     self.bytesPerChunk = samplesPerChunk * bytesPerFrame
 
     // Calculate max buffer size to hold ~10 seconds of audio (safety limit)
@@ -96,26 +96,31 @@ public class AudioBuffer {
   /// linearized into a pre-allocated scratch buffer — one memcpy, zero
   /// heap allocations.
   public func processChunks(_ handler: (UnsafeRawPointer, Int) -> Void) {
-    while availableBytes >= bytesPerChunk {
-      if readIndex + bytesPerChunk <= maxBufferSize {
+    processChunks(includePartialChunk: false, handler)
+  }
+
+  func processChunks(includePartialChunk: Bool, _ handler: (UnsafeRawPointer, Int) -> Void) {
+    while availableBytes >= bytesPerChunk || (includePartialChunk && availableBytes > 0) {
+      let count = min(availableBytes, bytesPerChunk)
+      if readIndex + count <= maxBufferSize {
         // Contiguous: point directly into the ring buffer
-        handler(buffer.advanced(by: readIndex), bytesPerChunk)
-        readIndex = (readIndex + bytesPerChunk) % maxBufferSize
+        handler(buffer.advanced(by: readIndex), count)
+        readIndex = (readIndex + count) % maxBufferSize
       } else {
         // Wrap-around: linearize into the pre-allocated scratch buffer
         let firstChunkSize = maxBufferSize - readIndex
-        let secondChunkSize = bytesPerChunk - firstChunkSize
+        let secondChunkSize = count - firstChunkSize
 
         linearizationBuffer.copyMemory(
           from: buffer.advanced(by: readIndex), byteCount: firstChunkSize)
         linearizationBuffer.advanced(by: firstChunkSize).copyMemory(
           from: buffer, byteCount: secondChunkSize)
 
-        handler(linearizationBuffer, bytesPerChunk)
+        handler(linearizationBuffer, count)
         readIndex = secondChunkSize
       }
 
-      availableBytes -= bytesPerChunk
+      availableBytes -= count
     }
   }
 }

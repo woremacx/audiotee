@@ -1,5 +1,6 @@
 import AudioTeeCore
 import CoreAudio
+import Dispatch
 import Foundation
 
 struct AudioTee {
@@ -8,6 +9,7 @@ struct AudioTee {
   var mute: Bool = false
   var stereo: Bool = false
   var nativeStereo: Bool = false
+  var outputPath: String?
   var sampleRate: Double?
   var chunkDuration: Double = 0.2
 
@@ -16,7 +18,7 @@ struct AudioTee {
   static func main() {
     let parser = SimpleArgumentParser(
       programName: "audiotee",
-      abstract: "Capture system audio and stream to stdout",
+      abstract: "Capture system audio to stdout or a file",
       discussion: """
         AudioTee captures system audio using Core Audio taps and streams it as structured output.
 
@@ -27,6 +29,7 @@ struct AudioTee {
 
         Examples:
           audiotee                              # Auto format, tap all processes
+          audiotee --native-stereo -o take.wav   # Record a WAV file, stop with Ctrl+C
           audiotee --sample-rate 16000          # Convert to 16kHz mono for ASR
           audiotee --sample-rate 8000           # Convert to 8kHz for telephony
           audiotee --include-processes 1234     # Only tap process 1234
@@ -48,6 +51,9 @@ struct AudioTee {
       name: "native-stereo",
       help: "Capture the default output device's first stream, which must be stereo")
     parser.addOption(
+      name: "output", shortName: "o",
+      help: "Create an output file (WAV for .wav, raw PCM otherwise)")
+    parser.addOption(
       name: "sample-rate",
       help: "Target sample rate (8000, 16000, 22050, 24000, 32000, 44100, 48000)")
     parser.addOption(
@@ -65,6 +71,7 @@ struct AudioTee {
       audioTee.mute = parser.getFlag("mute")
       audioTee.stereo = parser.getFlag("stereo")
       audioTee.nativeStereo = parser.getFlag("native-stereo")
+      audioTee.outputPath = try parser.getOptionalValue("output", as: String.self)
       audioTee.sampleRate = try parser.getOptionalValue("sample-rate", as: Double.self)
       audioTee.chunkDuration = try parser.getValue("chunk-duration", as: Double.self)
 
@@ -98,7 +105,24 @@ struct AudioTee {
   }
 
   func run() throws {
-    setupSignalHandlers()
+    var stopRequested = false
+    let signalSources = [SIGINT, SIGTERM].map { number in
+      let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+      source.setEventHandler {
+        stopRequested = true
+        let name = number == SIGINT ? "SIGINT" : "SIGTERM"
+        AudioTeeLogging.logger.info("Received \(name), initiating graceful shutdown...")
+        CFRunLoopStop(CFRunLoopGetMain())
+      }
+      signal(number, SIG_IGN)
+      source.activate()
+      return source
+    }
+    defer {
+      for source in signalSources {
+        source.cancel()
+      }
+    }
 
     AudioTeeLogging.logger.info("Starting AudioTee...")
 
@@ -143,14 +167,15 @@ struct AudioTee {
       throw ExitCode.failure
     }
 
-    let outputHandler = BinaryAudioOutputHandler()
+    let outputHandler = BinaryAudioOutputHandler(outputPath: outputPath)
     let recorder = try AudioRecorder(
       deviceID: deviceID, outputHandler: outputHandler, convertToSampleRate: sampleRate,
-      chunkDuration: chunkDuration)
+      chunkDuration: chunkDuration, allowUnconvertedFallback: !outputHandler.writesWAV)
+    try outputHandler.prepare(format: recorder.outputFormat)
     try recorder.startRecording()
 
     // Run until the run loop is stopped (by signal handler)
-    while true {
+    while !stopRequested {
       let result = CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 0.1, false)
       if result == CFRunLoopRunResult.stopped || result == CFRunLoopRunResult.finished {
         break
@@ -158,18 +183,8 @@ struct AudioTee {
     }
 
     AudioTeeLogging.logger.info("Shutting down...")
-    recorder.stopRecording()
-  }
-
-  private func setupSignalHandlers() {
-    signal(SIGINT) { _ in
-      AudioTeeLogging.logger.info("Received SIGINT, initiating graceful shutdown...")
-      CFRunLoopStop(CFRunLoopGetMain())
-    }
-    signal(SIGTERM) { _ in
-      AudioTeeLogging.logger.info("Received SIGTERM, initiating graceful shutdown...")
-      CFRunLoopStop(CFRunLoopGetMain())
-    }
+    recorder.stopRecording(includePartialChunk: outputHandler.writesWAV)
+    try outputHandler.finish()
   }
 
   private func convertProcessFlags() -> ([Int32], Bool) {
