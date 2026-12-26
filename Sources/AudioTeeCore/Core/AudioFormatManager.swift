@@ -5,6 +5,12 @@ import Foundation
 public class AudioFormatManager {
   public static func getDeviceFormat(deviceID: AudioObjectID) throws -> AudioStreamBasicDescription
   {
+    return try getDeviceFormat(deviceID: deviceID, matchingSampleRate: nil)
+  }
+
+  static func getDeviceFormat(deviceID: AudioObjectID, matchingSampleRate: Double?) throws
+    -> AudioStreamBasicDescription
+  {
     // First, wait for the device to become alive/ready
     let deviceReadyTimeout = 2.0  // 2 seconds max wait
     let pollInterval = 0.1  // 100ms poll interval
@@ -49,19 +55,21 @@ public class AudioFormatManager {
       let status = AudioObjectGetPropertyData(
         deviceID, &propertyAddress, 0, nil, &propertySize, &streamFormat)
 
-      if status == noErr {
+      let sampleRateMatches = matchingSampleRate.map { $0 == streamFormat.mSampleRate } ?? true
+      if status == noErr && sampleRateMatches {
         AudioTeeLogging.logger.debug(
           "Successfully retrieved device format", context: ["attempt": String(attempt)])
         return streamFormat
       }
 
       AudioTeeLogging.logger.info(
-        "------- Failed to get stream format after device ready check, retrying...",
+        "Input stream format is unavailable or not ready",
         context: [
           "attempt": String(attempt),
           "max_retries": String(maxRetries),
           "status": String(status),
           "device_id": String(deviceID),
+          "sample_rate": String(streamFormat.mSampleRate),
         ])
 
       // Don't delay on the last attempt
