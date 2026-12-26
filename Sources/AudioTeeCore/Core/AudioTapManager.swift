@@ -12,14 +12,11 @@ public class AudioTapManager {
   deinit {
     AudioTeeLogging.logger.debug("Cleaning up audio tap manager")
 
-    if let tapID = tapID {
-      AudioHardwareDestroyProcessTap(tapID)
-      self.tapID = nil
-    }
-
     if let deviceID = deviceID {
       AudioHardwareDestroyAggregateDevice(deviceID)
-      self.deviceID = nil
+    }
+    if let tapID = tapID {
+      AudioHardwareDestroyProcessTap(tapID)
     }
   }
 
@@ -27,14 +24,28 @@ public class AudioTapManager {
   public func setupAudioTap(with config: TapConfiguration) throws {
     AudioTeeLogging.logger.debug("Setting up audio tap manager")
 
-    tapID = try createSystemAudioTap(with: config)
-    deviceID = try createAggregateDevice()
-
-    guard let tapID = tapID, let deviceID = deviceID else {
+    guard tapID == nil, deviceID == nil else {
       throw AudioTeeError.setupFailed
     }
 
-    try addTapToAggregateDevice(tapID: tapID, deviceID: deviceID)
+    let tap = try createSystemAudioTap(with: config)
+    var aggregateID: AudioObjectID?
+    do {
+      let deviceID = try createAggregateDevice()
+      aggregateID = deviceID
+      try addTapToAggregateDevice(tapID: tap.id, deviceID: deviceID)
+      if let nativeSampleRate = tap.nativeSampleRate {
+        try configureNativeStereo(deviceID: deviceID, sampleRate: nativeSampleRate)
+      }
+      self.tapID = tap.id
+      self.deviceID = deviceID
+    } catch {
+      if let aggregateID = aggregateID {
+        AudioHardwareDestroyAggregateDevice(aggregateID)
+      }
+      AudioHardwareDestroyProcessTap(tap.id)
+      throw error
+    }
 
     AudioTeeLogging.logger.debug("Audio tap manager setup complete")
   }
@@ -44,19 +55,33 @@ public class AudioTapManager {
     return deviceID
   }
 
-  private func createSystemAudioTap(with config: TapConfiguration) throws -> AudioObjectID {
+  private func createSystemAudioTap(with config: TapConfiguration) throws
+    -> (id: AudioObjectID, nativeSampleRate: Double?)
+  {
     AudioTeeLogging.logger.debug("Creating tap description")
-    let description = CATapDescription()
+    let processes = try translatePIDsToProcessObjects(config.processes)
+    let description: CATapDescription
+    if config.useNativeStereo {
+      let deviceUID = try defaultOutputDeviceUID()
+      if config.isExclusive {
+        description = CATapDescription(
+          excludingProcesses: processes, deviceUID: deviceUID, stream: 0)
+      } else {
+        description = CATapDescription(processes: processes, deviceUID: deviceUID, stream: 0)
+      }
+    } else {
+      description = CATapDescription()
+      description.processes = processes
+      description.isMixdown = true
+      description.isMono = config.isMono
+      description.isExclusive = config.isExclusive
+      description.deviceUID = nil
+      description.stream = 0
+    }
 
     description.name = "audiotee-tap"
-    description.processes = try translatePIDsToProcessObjects(config.processes)  // Properly translate PIDs
     description.isPrivate = true
     description.muteBehavior = config.muteBehavior.coreAudioValue
-    description.isMixdown = true
-    description.isMono = config.isMono
-    description.isExclusive = config.isExclusive
-    description.deviceUID = nil  // system default
-    description.stream = 0  // first stream of output device
 
     AudioTeeLogging.logger.debug(
       "Tap description configured",
@@ -66,6 +91,8 @@ public class AudioTapManager {
         "mute": String(describing: description.muteBehavior),
         "mono": String(description.isMono),
         "exclusive": String(description.isExclusive),
+        "mixdown": String(description.isMixdown),
+        "device_uid": description.deviceUID ?? "",
       ])
 
     // Create the tap
@@ -75,7 +102,7 @@ public class AudioTapManager {
 
     AudioTeeLogging.logger.debug(
       "AudioHardwareCreateProcessTap completed", context: ["status": String(status)])
-    guard status == kAudioHardwareNoError else {
+    guard status == kAudioHardwareNoError, tapID != kAudioObjectUnknown else {
       AudioTeeLogging.logger.error(
         "Failed to create audio tap", context: ["status": String(status)])
       throw AudioTeeError.tapCreationFailed(status)
@@ -93,11 +120,76 @@ public class AudioTapManager {
         "Tap format retrieved",
         context: [
           "channels": String(streamDescription.mChannelsPerFrame),
-          "sample_rate": String(Int(streamDescription.mSampleRate)),
+          "sample_rate": String(format: "%g", streamDescription.mSampleRate),
         ])
     }
 
-    return tapID
+    if config.useNativeStereo {
+      if formatStatus != noErr {
+        AudioHardwareDestroyProcessTap(tapID)
+        throw AudioTeeError.tapFormatUnavailable(formatStatus)
+      }
+      if !streamDescription.mSampleRate.isFinite || streamDescription.mSampleRate <= 0
+        || streamDescription.mChannelsPerFrame != 2
+      {
+        AudioHardwareDestroyProcessTap(tapID)
+        throw AudioTeeError.unsupportedNativeStereoFormat
+      }
+      return (tapID, streamDescription.mSampleRate)
+    }
+
+    return (tapID, nil)
+  }
+
+  private func defaultOutputDeviceUID() throws -> String {
+    var address = getPropertyAddress(selector: kAudioHardwarePropertyDefaultOutputDevice)
+    var deviceID = AudioObjectID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioObjectID>.size)
+    let deviceStatus = AudioObjectGetPropertyData(
+      AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID)
+    guard deviceStatus == noErr, deviceID != kAudioObjectUnknown else {
+      throw AudioTeeError.defaultOutputDeviceUnavailable(deviceStatus)
+    }
+
+    address = getPropertyAddress(selector: kAudioDevicePropertyDeviceUID)
+    var uid: CFString?
+    size = UInt32(MemoryLayout<CFString?>.size)
+    let uidStatus = withUnsafeMutablePointer(to: &uid) {
+      AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, $0)
+    }
+    guard uidStatus == noErr, let uid = uid, CFStringGetLength(uid) > 0 else {
+      throw AudioTeeError.outputDeviceUIDUnavailable(uidStatus)
+    }
+    return uid as String
+  }
+
+  private func configureNativeStereo(deviceID: AudioObjectID, sampleRate: Double) throws {
+    var format = try AudioFormatManager.getDeviceFormat(deviceID: deviceID)
+    if format.mSampleRate != sampleRate {
+      var address = getPropertyAddress(selector: kAudioDevicePropertyNominalSampleRate)
+      var desiredRate = sampleRate
+      let status = AudioObjectSetPropertyData(
+        deviceID, &address, 0, nil, UInt32(MemoryLayout<Double>.size), &desiredRate)
+      guard status == noErr else {
+        throw AudioTeeError.aggregateSampleRateConfigurationFailed(status)
+      }
+      format = try AudioFormatManager.getDeviceFormat(
+        deviceID: deviceID, matchingSampleRate: sampleRate)
+    }
+
+    let flags = format.mFormatFlags
+    let isFloat = flags & kAudioFormatFlagIsFloat != 0
+    let isSigned = flags & kAudioFormatFlagIsSignedInteger != 0
+    let float32 = isFloat && format.mBitsPerChannel == 32 && format.mBytesPerFrame == 8
+    let signed16 =
+      !isFloat && isSigned && format.mBitsPerChannel == 16 && format.mBytesPerFrame == 4
+    guard format.mFormatID == kAudioFormatLinearPCM, format.mChannelsPerFrame == 2,
+      flags & (kAudioFormatFlagIsBigEndian | kAudioFormatFlagIsNonInterleaved) == 0,
+      float32 || signed16
+    else {
+      AudioFormatManager.logFormatInfo(format)
+      throw AudioTeeError.unsupportedNativeStereoFormat
+    }
   }
 
   private func createAggregateDevice() throws -> AudioObjectID {
@@ -129,8 +221,11 @@ public class AudioTapManager {
     var propertyAddress = getPropertyAddress(selector: kAudioTapPropertyUID)
     var propertySize = UInt32(MemoryLayout<CFString>.stride)
     var tapUID: CFString = "" as CFString
-    _ = withUnsafeMutablePointer(to: &tapUID) { tapUID in
+    let uidStatus = withUnsafeMutablePointer(to: &tapUID) { tapUID in
       AudioObjectGetPropertyData(tapID, &propertyAddress, 0, nil, &propertySize, tapUID)
+    }
+    guard uidStatus == noErr else {
+      throw AudioTeeError.tapAssignmentFailed(uidStatus)
     }
 
     // Add the tap to the aggregate device

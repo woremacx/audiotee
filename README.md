@@ -12,7 +12,7 @@ It's more likely you want to capture this output programmatically. Check out [Au
 
 System audio is captured using the [Core Audio taps](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps) API introduced in macOS 14.2 (released in December 2023). You can do whatever you want with this audio - save it to disk, visualise it, transcribe it, etc.
 
-By default, AudioTee captures audio output from **all** running processes. Tap output defaults to `mono` (configurable via the `--stereo` flag) and preserves your output device's sample rate (configurable via the `--sample-rate` flag). Only the default output device is currently supported.
+By default, AudioTee captures a mono mix of audio from **all** running processes. `--stereo` selects a stereo mix. The Core Audio mix can have a different sample rate from the output device. `--native-stereo` captures the default output device's first stream at its current sample rate when the stream is stereo.
 
 My original (and so far only) use case is streaming audio to a parent process which communicates with a realtime ASR service, so AudioTee makes some design decisions you might not agree with. Open an issue or a PR and we can talk about them. I'm also no Swift developer, so contributions improving codebase idioms and general hygiene are welcome. I have internal variations (and, frankly, improvements) of AudioTee which allow recording mic input as well as system audio, and I'm open to making that part of the main API.
 
@@ -81,8 +81,11 @@ Note that performing _any_ sample rate conversion will also convert the output b
 16-bit - assuming an original depth of 32-bit this results in a loss of dynamic range in exchange for a 50% reduction in output size. For ASR services, 16-bit is sufficient, but it's a non-obvious behaviour worth being aware of.
 
 ```bash
-# No sample rate preserves your device's default (probably 44.1 or 48kHz with 32-bit float bit depth)
+# Keep the Core Audio tap's sample rate and PCM format
 ./audiotee
+
+# Capture the default output device's first stereo stream at its current rate
+./audiotee --native-stereo
 
 # Any sample rate (even one matching your device default) converts to 16-bit signed integers (half the bandwidth)
 ./audiotee --sample-rate 16000
@@ -153,6 +156,7 @@ All program logs are written to `stderr` and can be captured separately:
 - `--exclude-processes`: Process IDs to exclude (space-separated, empty = none)
 - `--mute`: Mute processes being tapped
 - `--stereo`: Record in stereo
+- `--native-stereo`: Capture the default output device's first stream, which must be stereo
 - `--sample-rate`: Target sample rate (8000, 16000, 22050, 24000, 32000, 44100, 48000)
 - `--chunk-duration`: Audio chunk duration in seconds [default: 0.2, max: 5.0]
 
